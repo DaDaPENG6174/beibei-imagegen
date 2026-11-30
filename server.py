@@ -39,9 +39,14 @@ TOTAL_BUDGET = 480        # 一次生成最多耗多久（秒），超了就不�
 CONTENT_TRIES = 3         # 出图后硬校验（透明底/重复视图）不过关时，最多重画几次（含第一次）
 # ===========================================================
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+if getattr(sys, "frozen", False):                    # PyInstaller 打包后
+    HERE = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))     # 内置的 index.html 在这里
+    DATA_DIR = os.path.dirname(sys.executable)                          # config.json 放在 exe 旁边
+else:
+    HERE = os.path.dirname(os.path.abspath(__file__))
+    DATA_DIR = HERE
 PAGE = "index.html"
-CONFIG_FILE = os.path.join(HERE, "config.json")   # 页面里「重新配置」保存的设置，优先于上面的默认值
+CONFIG_FILE = os.path.join(DATA_DIR, "config.json")   # 页面里「重新配置」保存的设置，优先于上面的默认值
 
 
 def load_config():
@@ -58,6 +63,10 @@ def load_config():
     VISION_MODEL = str(c.get("vision_model") or VISION_MODEL)
     if isinstance(c.get("port"), int) and 1024 < c["port"] < 65536:
         PORT = c["port"]
+
+
+def has_key():
+    return bool(API_KEY) and API_KEY != "sk-your-key-here"
 
 
 def save_config(api_base, api_key, model, vision_model):
@@ -105,9 +114,9 @@ def _friendly(status, raw):
     if status in (502, 503, 504) or "upstream" in low:
         return "上游生图服务暂时抽风（HTTP %s）" % status
     if status == 401:
-        return "API Key 无效或已过期（HTTP 401）。请改 server.py 里的 API_KEY。"
+        return "API Key 无效或已过期（HTTP 401）。请点页面右上角「设置」，重新填写 API Key。"
     if status == 403:
-        return "没有权限调用这个模型（HTTP 403）。确认 MODEL 名字在 /models 列表里。"
+        return "这个 Key 没有权限调用该模型（HTTP 403）。请联系提供 Key 的人确认权限。"
     if status == 429:
         return "请求太频繁或额度用尽（HTTP 429）。等一分钟再试，或检查余额。"
     if status == 400:
@@ -154,6 +163,8 @@ def _send(make_req):
 
 def upstream_health():
     """探测 key 是否可用。返回 (是否正常, 说明, 模型列表)"""
+    if not has_key():
+        return False, "还没有填写 API Key。请点页面右上角「设置」，把 API Key 粘贴进去。", []
     def make():
         return urllib.request.Request(API_BASE + "/models", headers=_auth_headers(), method="GET")
 
@@ -304,7 +315,7 @@ def inspect_image(blob, anchor_blob=None):
         return blob, None, []
 
 
-MASK_GROW = 6               # 区域重制：划圈区域向外扩几像素，盖住接缝
+MASK_GROW = 2               # 区域重制：涂抹区域向外只扩几像素，盖住接缝（涂哪改哪，不宜过大）
 MASK_FEATHER = 4            # 再羽化几像素，让新旧像素自然过渡
 API_SIZES = ("1024x1024", "1536x1024", "1024x1536")
 
@@ -426,7 +437,7 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/config":
             # 不回传 Key，只告诉页面有没有配置
             self._json({"api_base": API_BASE, "model": MODEL, "vision_model": VISION_MODEL,
-                        "has_key": bool(API_KEY) and API_KEY != "sk-your-key-here"})
+                        "has_key": has_key()})
         elif p.startswith("/api/"):
             self._json({"error": "未知接口"}, 404)
         else:
@@ -440,6 +451,8 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_analyze()
         elif p == "/api/check":
             self._handle_check()
+        elif p == "/api/classify":
+            self._handle_classify()
         elif p == "/api/config":
             self._handle_config()
         elif p == "/api/inpaint":
@@ -463,6 +476,9 @@ class Handler(BaseHTTPRequestHandler):
         model = str(body.get("model") or "").strip()
         vision = str(body.get("vision_model") or "").strip()
         key = str(body.get("api_key") or "").strip() or API_KEY   # 留空 = 保留原 Key
+        if not key or key == "sk-your-key-here":
+            self._json({"error": "请先把 API Key 粘贴进来"}, 400)
+            return
         if not re.match(r"^https?://[^\s/]+", base):
             self._json({"error": "接口地址要以 http:// 或 https:// 开头"}, 400)
             return
@@ -573,21 +589,49 @@ class Handler(BaseHTTPRequestHandler):
         if not img:
             self._json({"error": "缺少图片"}, 400)
             return
+        extra = files.get("refs") or []
+        imgs = [(img[1], img[2])] + [(x[1], x[2]) for x in extra[:3]]
         prompt = (
-            "You are a jewelry product inspector. Look at the photo and write a factual product spec "
-            "that a photographer will use to reproduce this exact piece from other angles. "
-            "Use short bullet lines in English covering: item type; overall shape and proportions "
-            "(e.g. ring/oval/round, thickness, width relative to size); metal color and finish "
-            "(matte/polished/brushed); every decorative element with exact counts and positions; "
-            "pattern or engraving description; gemstones (count, cut, color, setting) or 'none'; "
-            "closure/clasp/bail/pin type if visible; sides that are visible and sides NOT visible. "
-            "Describe ONLY what you can actually see. For anything not visible write 'not visible'. "
-            "Never guess brand names. Maximum 170 words, no preamble.")
-        text, err = call_vision(prompt, [(img[1], img[2])], 500)
+            "你是珠宝饰品质检员。%s请仔细看图，写一份事实性的产品档案，供摄影师从其他角度还原这件饰品。"
+            "用简短的中文要点逐行输出，覆盖：饰品类型；整体形状与比例（粗细、宽窄、长短）；"
+            "材质与颜色、表面工艺（哑光/抛光/拉丝）；每一个装饰元素的确切数量和位置；"
+            "编织、绳结、串珠、花纹或雕刻的描述；宝石或珠子（数量、切工、颜色、镶嵌方式），没有就写“无”；"
+            "搭扣、挂环、插针、调节结等结构（如能看到）；哪些面已经拍到、哪些面没拍到。"
+            "分辨材质和结构时要格外小心：绳结、编织绳、金属珠、宝石珠、吊坠是不同的东西，看不清时写“疑似”并说明依据，不要硬猜。"
+            "只写你确实看得到的内容，看不到的写“未见”。不要猜测品牌。全部用中文，不超过 220 字，不要开场白。"
+            % ("下面是同一件饰品的 %d 张照片（不同角度），请综合判断。" % len(imgs) if len(imgs) > 1 else ""))
+        text, err = call_vision(prompt, imgs, 700)
         if err:
             self._json({"error": err}, 502)
             return
         self._json({"spec": text})
+
+    def _handle_classify(self):
+        """识别一张参考图的拍摄视角：front/back/left/right/top/bottom/detail。只做归类建议，前端可手动改。"""
+        fields, files = self._read_form()
+        if files is None:
+            return
+        img = files.get("image")
+        if not img:
+            self._json({"error": "缺少图片"}, 400)
+            return
+        prompt = (
+            "This is a photo of ONE jewelry piece. Decide which camera view it shows. "
+            "Choose exactly one: front (main face, looking straight at the decorated/worn-outward side), "
+            "back (reverse side, clasp/hook/pin/backing visible), left (pure left profile), right (pure right profile), "
+            "top (looking down from above), bottom (looking up from below), "
+            "detail (close-up macro of a small area, clasp, stone, engraving, or texture). "
+            "If the piece is mostly symmetric and you cannot tell left from right, answer left. "
+            "Reply with JSON only, no markdown: {\"view\": \"front|back|left|right|top|bottom|detail\"}")
+        text, err = call_vision(prompt, [(img[1], img[2])], 60)
+        if err:
+            self._json({"error": err}, 502)
+            return
+        m = re.search(r"front|back|left|right|top|bottom|detail", (text or "").lower())
+        if not m:
+            self._json({"error": "没认出视角：" + (text or "")[:60]}, 502)
+            return
+        self._json({"view": m.group(0)})
 
     def _handle_check(self):
         """质检：把原图和生成的视图对比，报告设计上的不一致（只做提示，不拦截）"""
@@ -730,6 +774,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # 黑窗口里中文不乱码（客户电脑多为 GBK 控制台）
+    if os.name == "nt":
+        os.system("chcp 65001 >nul")
+        os.system("title 贝贝生图（关闭此窗口即停止）")
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     port = PORT
     httpd = None
     for _ in range(12):
