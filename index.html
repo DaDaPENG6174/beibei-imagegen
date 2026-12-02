@@ -12,6 +12,7 @@
     --ok:#3f8f5c; --err:#b8423a;
   }
   *{box-sizing:border-box;margin:0;padding:0}
+  dialog{margin:auto}   /* 上面的 margin:0 会让弹窗贴在左上角，这里恢复 <dialog> 自带的居中 */
   html,body{height:100%}
   body{
     background:var(--bg); color:var(--ink);
@@ -65,6 +66,13 @@
   .cfg-actions button{padding:8px 16px; border-radius:9px; border:1px solid var(--line); background:#fff; cursor:pointer; font-size:13px}
   .cfg-actions button.primary{background:var(--gold-dk); color:#fff; border-color:var(--gold-dk)}
   .cfg-actions button:disabled{opacity:.6; cursor:default}
+  .cfg-opt{display:flex; align-items:center; gap:6px; font-size:11.5px; color:var(--ink-3); margin-top:6px}
+  .cfg-dialog .cfg-opt input{width:auto; padding:0}
+  .cfg-sub{font-size:11px; color:var(--ink-3); margin-top:4px; line-height:1.5}
+  .tier-seg{margin-top:20px}
+  .tier-seg + .gen{margin-top:10px}
+  .tier-note{font-size:11px; color:var(--ink-3); margin-top:6px; line-height:1.5; min-height:16px}
+  .chip.k4::after{content:"·4K"; font-size:10px; opacity:.8}
 
   main{
     flex:1; width:100%; max-width:1480px; margin:0 auto;
@@ -351,6 +359,10 @@
     <div class="hint" id="cfgHint">把你拿到的 API Key 粘贴到下面，点“保存并测试”即可。Key 只保存在这台电脑上。</div>
     <label for="cfgKey">API Key <span id="cfgKeyState"></span></label>
     <div class="cfg-keyrow"><input id="cfgKey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false"><button type="button" id="cfgShow">显示</button></div>
+    <label for="cfgKey4k">API Key（4K生图模型） <span id="cfgKey4kState">（可选）</span></label>
+    <input id="cfgKey4k" type="password" placeholder="不使用 4K 生图可留空" autocomplete="off" spellcheck="false">
+    <div class="cfg-sub">只有在页面选择「4K 生图」时，生成图片（整张生成、区域重制）才会用这个 Key；看图、质检等仍用上面的 API Key。</div>
+    <label class="cfg-opt" id="cfgClear4kRow" style="display:none"><input type="checkbox" id="cfgClear4k"> 清除已保存的 4K Key</label>
     <details class="cfg-adv">
       <summary>高级设置（一般不用改）</summary>
       <label for="cfgBase">接口地址（API Base URL）</label>
@@ -362,6 +374,14 @@
     </details>
     <div class="cfg-msg" id="cfgMsg"></div>
     <div class="cfg-actions"><button type="button" id="cfgCancel">取消</button><button type="submit" class="primary" id="cfgSave">保存并测试</button></div>
+  </form>
+</dialog>
+
+<dialog id="tierDialog" class="cfg-dialog">
+  <form method="dialog">
+    <h2>还没有配置 4K 生图的 Key</h2>
+    <div class="hint">你选择了「4K 生图」，但还没有填写 4K 生图模型的 Key。<br>请点击页面右上角的「设置」，在弹出窗口里找到「<b>API Key（4K生图模型）</b>」一栏填写，保存后再生成。<br>不想用 4K 的话，也可以改回「普通生图」。</div>
+    <div class="cfg-actions"><button type="button" id="tierBack">改回普通生图</button><button type="button" class="primary" id="tierGo">去设置</button></div>
   </form>
 </dialog>
 
@@ -428,6 +448,11 @@
       <textarea id="spec" placeholder="系统会先看图，用中文写出这件产品的结构、材质、数量、花纹等事实，之后每张图都按它生成。发现写错的地方（比如把绳结认成了珠子）可以直接改，也可以在生成的图片下方写修改意见。"></textarea>
     </div>
 
+    <div class="seg tier-seg" id="tierSeg" role="group" aria-label="生图档位">
+      <button type="button" data-tier="normal" class="on">普通生图<small id="tierNormalSize">1024 × 1536</small></button>
+      <button type="button" data-tier="4k">4K 生图<small id="tier4kSize">2160 × 3840</small></button>
+    </div>
+    <div class="tier-note" id="tierNote">用原本的接口，速度快</div>
     <button class="gen" id="genAll" disabled>生成六视图</button>
     <div class="gen-note" id="genNote">请先上传若干张饰品参考图</div>
     <div class="err-box" id="errBox"></div>
@@ -776,6 +801,7 @@
     v.versions = [];   // 每次生成的图（data URL）
     v.qas = [];        // 与 versions 一一对应的质检结果 {state:"wait|ok|warn|na", issues:[]}
     v.kinds = [];      // 与 versions 一一对应："full" 整张生成 / "local" 区域重制
+    v.tiers = [];      // 与 versions 一一对应："normal" 普通生图 / "4k" 4K 生图
     v.cur = -1;        // 当前显示第几个版本
     v.busy = false;
     v.timer = null;
@@ -814,7 +840,7 @@
       busyText: card.querySelector(".vbusy .t"),
       dl: card.querySelector(".dl")
     };
-    o.redo.addEventListener("click", function(){ generateView(v); });
+    o.redo.addEventListener("click", function(){ if(need4kKey()) return; generateView(v); });
     o.noteText.addEventListener("input", function(){ render(v); });
     o.fix.addEventListener("click", function(){ openFix(v); });
     o.dl.addEventListener("click", function(){ downloadView(v); });
@@ -844,7 +870,7 @@
       v.versions.forEach(function(_, i){
         var b = document.createElement("button");
         var q = v.qas[i];
-        b.className = "chip" + (i === v.cur ? " on" : "") + (q && q.state === "warn" ? " warn" : "") + (v.kinds[i] === "local" ? " local" : "");
+        b.className = "chip" + (i === v.cur ? " on" : "") + (q && q.state === "warn" ? " warn" : "") + (v.kinds[i] === "local" ? " local" : "") + (v.tiers[i] === "4k" ? " k4" : "");
         b.textContent = "第" + (i+1) + "次";
         b.addEventListener("click", function(){ v.cur = i; render(v); });
         e.vers.appendChild(b);
@@ -911,6 +937,7 @@
     dlAll.disabled = !anyImg;
     clearBtn.disabled = anyBusy;
     Array.prototype.forEach.call($("seg").querySelectorAll("button"), function(b){ b.disabled = anyBusy; });
+    Array.prototype.forEach.call($("tierSeg").querySelectorAll("button"), function(b){ b.disabled = anyBusy; });
   }
 
   // ---------- 生成 ----------
@@ -955,6 +982,7 @@
     }
     fd.append("prompt", buildPrompt(v, useAnchor, extras.length > 0, note));
     fd.append("size", SIZE);
+    fd.append("tier", tier);
 
     return fetch(API + "/api/generate", { method:"POST", body: fd })
       .then(function(r){
@@ -969,6 +997,7 @@
       .then(function(data){
         v.versions.push(data.image);
         v.kinds.push("full");
+        v.tiers.push(fd.get("tier") === "4k" ? "4k" : "normal");
         v.qas.push({ state:"wait", issues:[], hard:(data.flags || []).map(function(f){ return f.text; }), noref:!!v.noref });
         v.cur = v.versions.length - 1;      // 新图自动显示，旧版本留在切换按钮里
         runCheck(v, v.versions.length - 1); // 后台质检，不阻塞
@@ -1154,6 +1183,7 @@
   fixGo.addEventListener("click", function(){
     var v = fix.v;
     if(!v || !fix.has || v.busy) return;
+    if(need4kKey()) return;          // 选了 4K 但没 Key：弹提示，保留已涂抹的区域
     var issues = Array.prototype.map.call($("fixIssues").querySelectorAll("input:checked"), function(cb){ return cb.value; });
     var extra = $("fixExtra").value.trim();
     var baseUrl = fix.img.src;
@@ -1166,6 +1196,7 @@
       fd.append("reference", dataUrlToBlob(refFor(v) || state.dataUrl), "reference.jpg");
       fd.append("prompt", buildInpaintPrompt(v, issues, extra));
       fd.append("size", SIZE);
+      fd.append("tier", tier);
       fixDialog.close();
       runFix(v, fd);
     });
@@ -1192,6 +1223,7 @@
       .then(function(data){
         v.versions.push(data.image);
         v.kinds.push("local");
+        v.tiers.push(fd.get("tier") === "4k" ? "4k" : "normal");
         v.qas.push({ state:"wait", issues:[], hard:[] });
         v.cur = v.versions.length - 1;
         runCheck(v, v.versions.length - 1);
@@ -1259,6 +1291,7 @@
   // 并发队列：同时最多 CONCURRENCY 张
   function generateAll(){
     if(!state.dataUrl) return;
+    if(need4kKey()) return;
     var front = VIEWS[0];
     var rest = activeViews().slice(1).filter(function(v){ return !v.busy; });
     var total = rest.length + (front.busy ? 0 : 1), done = 0;
@@ -1298,7 +1331,7 @@
   function downloadView(v){
     if(v.cur < 0) return;
     var a = document.createElement("a");
-    a.download = "贝贝生图_" + v.name + "_第" + (v.cur+1) + "次_" + fileStamp() + ".png";
+    a.download = "贝贝生图_" + v.name + "_第" + (v.cur+1) + "次" + (v.tiers[v.cur] === "4k" ? "_4K" : "") + "_" + fileStamp() + ".png";
     a.href = v.versions[v.cur];
     document.body.appendChild(a); a.click(); a.remove();
   }
@@ -1331,12 +1364,42 @@
 
   // ---------- 接口设置（客户自己粘贴 API Key；首次打开没有 Key 时自动弹出） ----------
   var cfgDialog = $("cfgDialog"), cfgMsg = $("cfgMsg"), cfgSave = $("cfgSave"), cfgHasKey = false;
+
+  // ---------- 普通生图 / 4K 生图 ----------
+  // 选 4K 后，只有「生成图片」（整张生成、区域重制）走 4K 生图 Key；看图、质检、产品档案仍用原来的 Key 和模型。
+  var tier = "normal", has4k = false, size4k = "2160x3840";
+  function pretty(sz){ return String(sz).replace("x", " × "); }
+  function applyTier(newSize){
+    if(newSize) size4k = newSize;
+    $("tier4kSize").textContent = pretty(size4k);
+    Array.prototype.forEach.call($("tierSeg").querySelectorAll("button"), function(b){
+      b.classList.toggle("on", b.getAttribute("data-tier") === tier);
+    });
+    $("tierNote").textContent = tier === "4k"
+      ? (has4k ? "使用 4K 生图 Key，出图更大更慢，费用通常也更高" : "还没有填写 4K 生图的 Key：点「设置」→「API Key（4K生图模型）」")
+      : "用原本的接口，速度快";
+  }
+  function need4kKey(){
+    if(tier !== "4k" || has4k) return false;
+    if(!$("tierDialog").open) $("tierDialog").showModal();
+    return true;
+  }
+  Array.prototype.forEach.call($("tierSeg").querySelectorAll("button"), function(b){
+    b.addEventListener("click", function(){ tier = b.getAttribute("data-tier"); applyTier(); });
+  });
+  $("tierBack").addEventListener("click", function(){ tier = "normal"; applyTier(); $("tierDialog").close(); });
+  $("tierGo").addEventListener("click", function(){ $("tierDialog").close(); openCfg(false); });
+  applyTier();
   function openCfg(first){
     cfgMsg.textContent = ""; cfgMsg.className = "cfg-msg"; $("cfgKey").value = ""; $("cfgKey").type = "password"; $("cfgShow").textContent = "显示";
     return fetch(API + "/api/config", { cache:"no-store" })
       .then(function(r){ return r.json(); })
       .then(function(c){
         cfgHasKey = !!c.has_key;
+        has4k = !!c.has_key_4k; applyTier(c.size_4k);
+        $("cfgKey4k").value = ""; $("cfgClear4k").checked = false;
+        $("cfgClear4kRow").style.display = c.has_key_4k ? "flex" : "none";
+        $("cfgKey4kState").textContent = c.has_key_4k ? "（已配置，不改请留空）" : "（可选，不用 4K 可留空）";
         $("cfgBase").value = c.api_base || ""; $("cfgModel").value = c.model || ""; $("cfgVision").value = c.vision_model || "";
         $("cfgKeyState").textContent = c.has_key ? "（已配置，不改请留空）" : "（还没填写）";
         $("cfgTitle").textContent = first ? "首次使用：请填写 API Key" : "接口设置";
@@ -1356,10 +1419,13 @@
     if(!key && !cfgHasKey){ cfgMsg.className = "cfg-msg"; cfgMsg.textContent = "请先把 API Key 粘贴进来"; return; }
     cfgSave.disabled = true; cfgMsg.className = "cfg-msg"; cfgMsg.textContent = "";
     fetch(API + "/api/config", { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({
-      api_base: $("cfgBase").value, api_key: key, model: $("cfgModel").value, vision_model: $("cfgVision").value
+      api_base: $("cfgBase").value, api_key: key, model: $("cfgModel").value, vision_model: $("cfgVision").value,
+      api_key_4k: $("cfgKey4k").value.trim(), clear_key_4k: $("cfgClear4k").checked
     }) })
       .then(function(r){ return r.json().then(function(d){ if(!r.ok) throw new Error(d.error || ("服务返回 " + r.status)); return d; }); })
-      .then(function(){
+      .then(function(d){
+        has4k = !!d.has_key_4k; applyTier();
+        $("cfgKey4k").value = "";
         cfgMsg.className = "cfg-msg ok"; cfgMsg.textContent = "已保存，正在测试连接…";
         return fetch(API + "/api/health", { cache:"no-store" }).then(function(r){ return r.json(); });
       })
@@ -1372,7 +1438,7 @@
   });
   // 首次打开：还没有 Key，直接弹出设置
   fetch(API + "/api/config", { cache:"no-store" }).then(function(r){ return r.json(); })
-    .then(function(c){ if(!c.has_key) openCfg(true); }).catch(function(){});
+    .then(function(c){ has4k = !!c.has_key_4k; applyTier(c.size_4k); if(!c.has_key) openCfg(true); }).catch(function(){});
   // ---------- 事件 ----------
   drop.addEventListener("click", function(e){ fileInput.click(); });
   clearBtn.addEventListener("click", function(e){ e.stopPropagation(); clearAllRefs(); });

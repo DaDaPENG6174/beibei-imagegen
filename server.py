@@ -26,6 +26,15 @@ API_BASE = "https://stariver.top/v1"
 API_KEY = "sk-your-key-here"
 MODEL = "gpt-image-2.6-flare"
 VISION_MODEL = "gpt-5.6-luna"   # 看图模型：产品档案提取、生成结果质检（防幻觉流程用）
+# ---- 4K 生图（可选）----
+# 页面里选了「4K 生图」时，只有生图请求（整张生成、区域重制）用下面这个 Key 去调用；
+# 看图（产品档案、质检、分类）和接口检测一直用上面的 API_KEY 和 VISION_MODEL。
+# 在页面「设置」里的「API Key（4K生图模型）」填写，保存在 config.json；留空表示不使用 4K。
+API_KEY_4K = ""
+MODEL_4K = "gpt-image-2.5-sunburst"   # 4K 生图的模型名（官方 4K 生图指南指定）；仍可在 config.json 里用 "model_4k" 覆盖
+SIZE_4K = "2160x3840"           # 4K 竖版 2:3（普通生图是 1024x1536）；官方指南指定
+TIMEOUT_4K = 900                # 4K 单次生成超时（秒），比普通生图慢得多
+TOTAL_BUDGET_4K = 1500          # 4K 一次生成最多耗多久（秒），超了就不再重试
 HOST = "127.0.0.1"
 PORT = 8710               # 可在 config.json 里加 "port": 端口号 覆盖
 OPEN_BROWSER = True       # 启动后自动打开浏览器
@@ -46,12 +55,13 @@ else:
     HERE = os.path.dirname(os.path.abspath(__file__))
     DATA_DIR = HERE
 PAGE = "index.html"
+NEED_4K_KEY_MSG = "选择了「4K 生图」，但还没有填写 4K 生图的 Key。请点页面右上角「设置」，在「API Key（4K生图模型）」里填写后再试；也可以改回「普通生图」。"
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")   # 页面里「重新配置」保存的设置，优先于上面的默认值
 
 
 def load_config():
     """读取 config.json（如果有），覆盖上面的默认配置"""
-    global API_BASE, API_KEY, MODEL, VISION_MODEL, PORT
+    global API_BASE, API_KEY, MODEL, VISION_MODEL, PORT, API_KEY_4K, MODEL_4K, SIZE_4K
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             c = json.load(f)
@@ -61,6 +71,10 @@ def load_config():
     API_KEY = str(c.get("api_key") or API_KEY)
     MODEL = str(c.get("model") or MODEL)
     VISION_MODEL = str(c.get("vision_model") or VISION_MODEL)
+    API_KEY_4K = str(c.get("api_key_4k") or API_KEY_4K).strip()
+    MODEL_4K = str(c.get("model_4k") or MODEL_4K).strip()
+    if re.match(r"^\d{3,5}x\d{3,5}$", str(c.get("size_4k") or "")):
+        SIZE_4K = c["size_4k"]
     if isinstance(c.get("port"), int) and 1024 < c["port"] < 65536:
         PORT = c["port"]
 
@@ -69,14 +83,33 @@ def has_key():
     return bool(API_KEY) and API_KEY != "sk-your-key-here"
 
 
-def save_config(api_base, api_key, model, vision_model):
-    global API_BASE, API_KEY, MODEL, VISION_MODEL
+def has_key_4k():
+    return bool(API_KEY_4K)
+
+
+def save_config(api_base, api_key, model, vision_model, api_key_4k=None):
+    """保存设置。api_key_4k=None 表示不动 4K Key，空字符串表示清除。
+    config.json 里的其他项（port、model_4k、size_4k 等）原样保留。"""
+    global API_BASE, API_KEY, MODEL, VISION_MODEL, API_KEY_4K
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    if api_key_4k is None:
+        api_key_4k = API_KEY_4K
+    data.update({"api_base": api_base, "api_key": api_key, "model": model, "vision_model": vision_model})
+    if api_key_4k:
+        data["api_key_4k"] = api_key_4k
+    else:
+        data.pop("api_key_4k", None)
     tmp = CONFIG_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"api_base": api_base, "api_key": api_key, "model": model,
-                   "vision_model": vision_model}, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, CONFIG_FILE)
-    API_BASE, API_KEY, MODEL, VISION_MODEL = api_base, api_key, model, vision_model
+    API_BASE, API_KEY, MODEL, VISION_MODEL, API_KEY_4K = api_base, api_key, model, vision_model, api_key_4k
 
 
 load_config()
@@ -87,9 +120,9 @@ def log(msg):
     sys.stderr.flush()
 
 
-def _auth_headers():
+def _auth_headers(key=None):
     return {
-        "Authorization": "Bearer " + API_KEY,
+        "Authorization": "Bearer " + (key or API_KEY),
         "Accept": "application/json",
         "User-Agent": "JinxiangStudio/1.0",
     }
@@ -111,7 +144,9 @@ def _friendly(status, raw):
         pass
 
     low = (msg or "").lower()
-    if status in (502, 503, 504) or "upstream" in low:
+    if status == 402 or any(k in low for k in ("insufficient", "quota", "balance", "payment", "余额", "额度", "欠费")):
+        return "账户余额不足或额度已用完（HTTP %s）。请到提供 Key 的网站充值或检查额度，充值后再点生成；这不是网络波动，等待或重试没有用。" % status
+    if status in (502, 503, 504) or (status >= 500 and "upstream" in low):
         return "上游生图服务暂时抽风（HTTP %s）" % status
     if status == 401:
         return "API Key 无效或已过期（HTTP 401）。请点页面右上角「设置」，重新填写 API Key。"
@@ -124,11 +159,14 @@ def _friendly(status, raw):
     return "HTTP %s：%s" % (status, msg)
 
 
-def _send(make_req):
+def _send(make_req, timeout=None, budget=None):
     """发出请求，失败自动重试。返回 (json, 错误信息, 重试次数)
 
     make_req 是个函数：每次重试都重新构造 Request，避免 body 被消费掉。
+    timeout / budget：单次超时与总耗时上限（秒），默认用普通生图的 TIMEOUT / TOTAL_BUDGET，4K 会传更大的值。
     """
+    timeout = timeout or TIMEOUT
+    budget = budget or TOTAL_BUDGET
     started = time.time()
     last_err = "未知错误"
     tried = 0
@@ -137,7 +175,7 @@ def _send(make_req):
         tried = attempt
         wait = None
         try:
-            with urllib.request.urlopen(make_req(), timeout=TIMEOUT) as r:
+            with urllib.request.urlopen(make_req(), timeout=timeout) as r:
                 return json.loads(r.read().decode("utf-8")), None, attempt - 1
         except urllib.error.HTTPError as e:
             raw = e.read().decode("utf-8", "replace")
@@ -152,7 +190,7 @@ def _send(make_req):
 
         if attempt >= TRIES:
             break
-        if time.time() - started + (wait or 0) > TOTAL_BUDGET:
+        if time.time() - started + (wait or 0) > budget:
             break
         log("第 %d 次失败（%s），%d 秒后重试…" % (attempt, last_err, wait))
         time.sleep(wait)
@@ -197,23 +235,39 @@ def build_multipart(fields, files):
     return b"".join(out), "multipart/form-data; boundary=" + boundary
 
 
-def call_edit(images, prompt, size, mask=None):
+def _gen_conf(tier):
+    """生图请求用哪个 Key / 模型 / 超时。只有生图走这里；看图永远用 API_KEY 和 VISION_MODEL。"""
+    if tier == "4k":
+        return API_KEY_4K, (MODEL_4K or MODEL), TIMEOUT_4K, TOTAL_BUDGET_4K
+    return API_KEY, MODEL, TIMEOUT, TOTAL_BUDGET
+
+
+def tier_kw(tier):
+    """普通生图的调用保持原样（不带 tier 参数），只有 4K 才额外传 tier="4k"。"""
+    return {"tier": "4k"} if tier == "4k" else {}
+
+
+def call_edit(images, prompt, size, mask=None, tier="normal"):
     """有参考图 → /images/edits（multipart）。images = [(文件名, mime, 字节), ...]
     第 1 张是原始产品照（权威参考），第 2 张（可选）是已确认的前视图（只用来对齐设计）。
-    mask（可选）：PNG 字节，透明处为允许重画的区域，作用于第 1 张图（区域重制用）。"""
-    fields = {"model": MODEL, "prompt": prompt, "n": "1", "size": size}
+    mask（可选）：PNG 字节，透明处为允许重画的区域，作用于第 1 张图（区域重制用）。
+    tier："normal" 用原本的 Key；"4k" 用 4K 生图 Key（和可选的 4K 模型名）。"""
+    key, model, timeout, budget = _gen_conf(tier)
+    fields = {"model": model, "prompt": prompt, "n": "1", "size": size}
+    if tier == "4k":
+        fields.update({"quality": "high", "output_format": "png"})   # 官方 4K 生图指南要求
     field = "image[]" if len(images) > 1 else "image"
     parts = [(field, fn, mime, blob) for fn, mime, blob in images]
     if mask:
         parts.append(("mask", "mask.png", "image/png", mask))
     body, ctype = build_multipart(fields, parts)
-    h = _auth_headers()
+    h = _auth_headers(key)
     h["Content-Type"] = ctype
 
     def make():
         return urllib.request.Request(API_BASE + "/images/edits", data=body,
                                       headers=h, method="POST")
-    return _send(make)
+    return _send(make, timeout, budget)
 
 
 def call_vision(prompt, images, max_tokens=700):
@@ -239,16 +293,20 @@ def call_vision(prompt, images, max_tokens=700):
         return None, "看图模型返回了看不懂的内容"
 
 
-def call_generate(prompt, size):
+def call_generate(prompt, size, tier="normal"):
     """无参考图 → /images/generations（JSON）"""
-    payload = json.dumps({"model": MODEL, "prompt": prompt, "n": 1, "size": size}).encode()
-    h = _auth_headers()
+    key, model, timeout, budget = _gen_conf(tier)
+    body = {"model": model, "prompt": prompt, "n": 1, "size": size}
+    if tier == "4k":
+        body.update({"quality": "high", "output_format": "png"})   # 官方 4K 生图指南要求
+    payload = json.dumps(body).encode()
+    h = _auth_headers(key)
     h["Content-Type"] = "application/json"
 
     def make():
         return urllib.request.Request(API_BASE + "/images/generations", data=payload,
                                       headers=h, method="POST")
-    return _send(make)
+    return _send(make, timeout, budget)
 
 
 # ---------- 出图后的硬校验（不靠模型，用代码判断） ----------
@@ -341,6 +399,23 @@ def api_mask(region):
     buf = io.BytesIO()
     out.save(buf, "PNG")
     return buf.getvalue()
+
+
+def _shrink_ref(blob, mime, limit=2048):
+    """参考图过大时缩到最长边 limit 以内（JPEG）。只用于“前视图基准”这类仅供对齐设计的参考，
+    不用于区域重制（那里图片尺寸必须与遮罩一致）。失败则原样返回。"""
+    try:
+        im = Image.open(io.BytesIO(blob))
+        if max(im.size) <= limit:
+            return blob
+        im = _flat_rgb(im)
+        im.thumbnail((limit, limit), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=92)
+        return buf.getvalue()
+    except Exception as e:
+        log("参考图缩小失败，按原图发送：%s" % e)
+        return blob
 
 
 RETRY_HINT = {
@@ -437,7 +512,7 @@ class Handler(BaseHTTPRequestHandler):
         elif p == "/api/config":
             # 不回传 Key，只告诉页面有没有配置
             self._json({"api_base": API_BASE, "model": MODEL, "vision_model": VISION_MODEL,
-                        "has_key": has_key()})
+                        "has_key": has_key(), "has_key_4k": has_key_4k(), "size_4k": SIZE_4K})
         elif p.startswith("/api/"):
             self._json({"error": "未知接口"}, 404)
         else:
@@ -476,6 +551,11 @@ class Handler(BaseHTTPRequestHandler):
         model = str(body.get("model") or "").strip()
         vision = str(body.get("vision_model") or "").strip()
         key = str(body.get("api_key") or "").strip() or API_KEY   # 留空 = 保留原 Key
+        # 4K 生图 Key（可选）：不传或留空 = 保持不变；clear_key_4k=true = 清除
+        if body.get("clear_key_4k"):
+            key_4k = ""
+        else:
+            key_4k = str(body.get("api_key_4k") or "").strip() or None
         if not key or key == "sk-your-key-here":
             self._json({"error": "请先把 API Key 粘贴进来"}, 400)
             return
@@ -485,9 +565,9 @@ class Handler(BaseHTTPRequestHandler):
         if not model or not vision:
             self._json({"error": "生图模型和看图模型都要填"}, 400)
             return
-        save_config(base, key, model, vision)
-        log("配置已更新：%s / %s / %s" % (API_BASE, MODEL, VISION_MODEL))
-        self._json({"ok": True})
+        save_config(base, key, model, vision, key_4k)
+        log("配置已更新：%s / %s / %s / 4K Key %s" % (API_BASE, MODEL, VISION_MODEL, "已配置" if has_key_4k() else "未配置"))
+        self._json({"ok": True, "has_key_4k": has_key_4k()})
 
     def _handle_inpaint(self):
         """区域重制：只重画用户划圈的区域，其余像素由本服务按原图逐像素保留。
@@ -503,6 +583,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         base, marked, ref, mask = (files.get(k) for k in ("base", "marked", "reference", "mask"))
         prompt = (fields.get("prompt") or "").strip()
+        tier = "4k" if (fields.get("tier") or "").strip() == "4k" else "normal"
+        if tier == "4k" and not has_key_4k():
+            self._json({"error": NEED_4K_KEY_MSG, "code": "need_4k_key"}, 400)
+            return
         if not (base and marked and ref and mask) or not prompt:
             self._json({"error": "缺少图片、划圈区域或提示词"}, 400)
             return
@@ -519,18 +603,18 @@ class Handler(BaseHTTPRequestHandler):
         buf = io.BytesIO()
         base_im.save(buf, "PNG")
         size = "%dx%d" % base_im.size
-        if size not in API_SIZES:
+        if size not in API_SIZES and size != SIZE_4K:
             size = (fields.get("size") or "").strip() or "auto"
         refs = [("current.png", "image/png", buf.getvalue()),
                 (marked[0] or "marked.png", marked[1], marked[2]),
                 (ref[0] or "reference.jpg", ref[1], ref[2])]
         t0 = time.time()
-        data, err, tries = call_edit(refs, prompt, size, api_mask(region))
+        data, err, tries = call_edit(refs, prompt, size, api_mask(region), **tier_kw(tier))
         mask_used = True
         if err and "HTTP 400" in err:
             # 部分中转站不支持 mask 字段：改为只靠提示词和红圈定位，区域外仍由本服务保证不变
             log("上游拒绝了遮罩参数（%s），改为不带遮罩重试" % err)
-            data, err, more = call_edit(refs, prompt, size)
+            data, err, more = call_edit(refs, prompt, size, **tier_kw(tier))
             tries += more
             mask_used = False
         if err:
@@ -673,14 +757,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "缺少 boundary"}, 400)
             return
         length = int(self.headers.get("Content-Length") or 0)
-        if length > 60 * 1048576:
-            self._json({"error": "请求太大：原图加参考图请控制在 60MB 内"}, 400)
+        if length > 100 * 1048576:
+            self._json({"error": "请求太大：原图加参考图请控制在 100MB 内"}, 400)
             return
         raw = self.rfile.read(length)
         fields, files = parse_multipart(raw, m.group(1).strip('"'))
 
         prompt = (fields.get("prompt") or "").strip()
-        size = (fields.get("size") or "").strip() or "1024x1024"
+        tier = "4k" if (fields.get("tier") or "").strip() == "4k" else "normal"
+        if tier == "4k" and not has_key_4k():
+            self._json({"error": NEED_4K_KEY_MSG, "code": "need_4k_key"}, 400)
+            return
+        size = SIZE_4K if tier == "4k" else ((fields.get("size") or "").strip() or "1024x1024")
         img = files.get("image")
         anchor = files.get("anchor")      # 可选：已确认的前视图，用来对齐设计
         extra_refs = [r for r in (files.get("refs") or []) if r[2]][:4]   # 可选：其他视角实拍，最多 4 张
@@ -698,6 +786,8 @@ class Handler(BaseHTTPRequestHandler):
         best = None                      # (url, flags)
         cur_prompt = prompt
         anchor_blob = anchor[2] if (anchor and anchor[2]) else None
+        if anchor_blob and HAVE_PIL:
+            anchor = (anchor[0], anchor[1], _shrink_ref(anchor_blob, anchor[1]))   # 4K 前视图当参考没必要全尺寸
 
         for content_try in range(1, CONTENT_TRIES + 1):
             tries = 0
@@ -711,9 +801,9 @@ class Handler(BaseHTTPRequestHandler):
                     refs += [(r[0], r[1], r[2]) for r in extra_refs]
                     if anchor_blob:
                         refs.append((anchor[0], anchor[1], anchor[2]))
-                    data, err, tries = call_edit(refs, cur_prompt, size)
+                    data, err, tries = call_edit(refs, cur_prompt, size, **tier_kw(tier))
                 else:
-                    data, err, tries = call_generate(cur_prompt, size)
+                    data, err, tries = call_generate(cur_prompt, size, **tier_kw(tier))
                 total_tries += tries
 
                 items = (data or {}).get("data") or []
@@ -769,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
         url, flags = best
         log("生成成功，用时 %.0f 秒，重试 %d 次，校验：%s"
             % (time.time() - t0, total_tries, "、".join(flags) or "通过"))
-        self._json({"image": url, "size": size, "retries": total_tries,
+        self._json({"image": url, "size": size, "tier": tier, "retries": total_tries,
                     "flags": [{"code": f, "text": FLAG_TEXT[f]} for f in flags]})
 
 
