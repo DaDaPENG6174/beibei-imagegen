@@ -55,6 +55,9 @@
   .cfg-dialog label{display:block; font-size:12px; color:var(--ink-2); margin:10px 0 4px}
   .cfg-dialog input{width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:9px; font:inherit; font-size:13px; background:#fff}
   .cfg-dialog input:focus{outline:none; border-color:var(--gold-lt)}
+  .contact-wx{display:flex; align-items:center; gap:8px; margin:14px 0 4px}
+  .contact-wx code{flex:1; padding:10px 12px; border:1px dashed var(--line); border-radius:9px; background:#fff; font-size:15px; letter-spacing:.04em; text-align:center; user-select:all}
+  .contact-msg{font-size:12px; color:#4a8c3f; min-height:16px; margin-top:6px}
   .cfg-msg{font-size:12px; color:var(--err); margin-top:10px; min-height:16px; white-space:pre-wrap}
   .cfg-keyrow{display:flex; gap:8px}
   .cfg-keyrow button{flex:none; padding:0 12px; border:1px solid var(--line); border-radius:9px; background:#fff; cursor:pointer; font-size:12px; color:var(--ink-2)}
@@ -341,6 +344,7 @@
     <span class="dot wait" id="dot"></span>
     <span id="statusText">正在连接…</span>
     <button id="retryStatus" style="display:none">重试</button>
+    <button id="contactBtn">联系站长</button>
     <button id="reconfigBtn">设置</button>
   </div>
 </header>
@@ -362,6 +366,17 @@
     </details>
     <div class="cfg-msg" id="cfgMsg"></div>
     <div class="cfg-actions"><button type="button" id="cfgCancel">取消</button><button type="submit" class="primary" id="cfgSave">保存并测试</button></div>
+  </form>
+</dialog>
+
+<dialog id="contactDialog" class="cfg-dialog">
+  <form method="dialog">
+    <h2>联系站长</h2>
+    <div class="hint">使用中有任何问题、建议或需要开通服务，都可以添加站长微信联系。</div>
+    <label for="contactWx">微信号</label>
+    <div class="contact-wx"><code id="contactWx">loneleafly</code><button type="button" id="contactCopy">复制</button></div>
+    <div class="contact-msg" id="contactMsg"></div>
+    <div class="cfg-actions"><button type="submit" class="primary">关闭</button></div>
   </form>
 </dialog>
 
@@ -1346,6 +1361,24 @@
       .catch(function(){ showErr("读取当前设置失败，请确认「贝贝生图」的黑色窗口还开着。"); });
   }
   reconfigBtn.addEventListener("click", function(){ openCfg(false); });
+  $("contactBtn").addEventListener("click", function(){
+    $("contactMsg").textContent = "";
+    $("contactDialog").showModal();
+  });
+  $("contactCopy").addEventListener("click", function(){
+    var wx = $("contactWx").textContent.trim(), msg = $("contactMsg");
+    function ok(){ msg.textContent = "已复制，去微信添加好友吧"; }
+    if(navigator.clipboard && navigator.clipboard.writeText){
+      navigator.clipboard.writeText(wx).then(ok, function(){ fallbackCopy(wx, ok, msg); });
+    }else{ fallbackCopy(wx, ok, msg); }
+  });
+  function fallbackCopy(text, ok, msg){
+    var t = document.createElement("textarea");
+    t.value = text; t.style.position = "fixed"; t.style.opacity = "0";
+    document.body.appendChild(t); t.select();
+    try{ document.execCommand("copy"); ok(); }catch(e){ msg.textContent = "复制失败，请手动长按选中复制"; }
+    document.body.removeChild(t);
+  }
   $("cfgShow").addEventListener("click", function(){
     var k = $("cfgKey"), show = k.type === "password"; k.type = show ? "text" : "password"; this.textContent = show ? "隐藏" : "显示";
   });
